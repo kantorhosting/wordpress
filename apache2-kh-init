@@ -1,0 +1,59 @@
+#!/bin/bash
+# Dijalankan entrypoint resmi WordPress setelah /var/www/html & wp-config.php siap.
+#  1. Jumlah proses Apache disesuaikan batas memori container (paket KH 256 MB+).
+#  2. WordPress dipasang otomatis dari env KH_WP_* kalau belum terpasang; tanpa
+#     KH_WP_ADMIN_PASSWORD container berhenti (wizard install.php tidak dibuka).
+#  3. Apache dijalankan.
+set -euo pipefail
+
+# ---- 1. Apache prefork: ±40 MB per proses PHP ----
+mem=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || echo max)
+if [[ "$mem" =~ ^[0-9]+$ ]] && [ "$mem" -lt $((64 * 1024 * 1024 * 1024)) ]; then
+	workers=$((mem / 1024 / 1024 / 40))
+	[ "$workers" -lt 3 ] && workers=3
+	[ "$workers" -gt 150 ] && workers=150
+	cat > /etc/apache2/conf-enabled/zz-kh-mpm.conf <<CONF
+<IfModule mpm_prefork_module>
+	StartServers 2
+	MinSpareServers 1
+	MaxSpareServers 3
+	MaxRequestWorkers $workers
+	MaxConnectionsPerChild 1000
+</IfModule>
+CONF
+	echo >&2 "kh: Apache MaxRequestWorkers=$workers (memori $((mem / 1024 / 1024)) MB)"
+fi
+
+# ---- 2. Instalasi otomatis ----
+export WP_CLI_CACHE_DIR=/tmp/wp-cli-cache
+wpcli() { setpriv --reuid=www-data --regid=www-data --clear-groups /usr/local/bin/wp --path=/var/www/html "$@"; }
+
+db_ready() {
+	php -r '
+		mysqli_report(MYSQLI_REPORT_OFF);
+		$m = @new mysqli(getenv("WORDPRESS_DB_HOST"), getenv("WORDPRESS_DB_USER"), getenv("WORDPRESS_DB_PASSWORD"), getenv("WORDPRESS_DB_NAME"));
+		exit($m->connect_errno ? 1 : 0);'
+}
+for i in $(seq 1 45); do
+	db_ready && break
+	if [ "$i" = 45 ]; then
+		echo >&2 "kh: database ${WORDPRESS_DB_HOST:-?} belum bisa dihubungi setelah 90 detik"
+		exit 1
+	fi
+	sleep 2
+done
+
+if ! wpcli core is-installed --skip-plugins --skip-themes 2>/dev/null; then
+	if [ -z "${KH_WP_ADMIN_PASSWORD:-}" ]; then
+		echo >&2 "kh: WordPress belum terpasang dan KH_WP_ADMIN_PASSWORD kosong; berhenti supaya install.php tidak terbuka."
+		exit 1
+	fi
+	printf '%s' "$KH_WP_ADMIN_PASSWORD" | wpcli core install --skip-email \
+		--url="$KH_WP_URL" --title="${KH_WP_TITLE:-WordPress}" \
+		--admin_user="$KH_WP_ADMIN_USER" --admin_email="$KH_WP_ADMIN_EMAIL" --prompt=admin_password >/dev/null
+	echo >&2 "kh: WordPress terpasang di $KH_WP_URL (admin $KH_WP_ADMIN_USER)"
+fi
+unset KH_WP_ADMIN_PASSWORD
+
+# ---- 3. Apache ----
+exec apache2-foreground
